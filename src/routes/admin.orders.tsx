@@ -18,6 +18,7 @@ import {
   MessageCircle,
 } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
+import { inr, site } from "@/lib/site";
 import { updateAdminOrderStatus, resendOrderNotification, listAdminOrders } from "@/lib/orders.functions";
 import { InvoiceBill } from "@/components/site/InvoiceBill";
 

@@ -17,7 +17,9 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
         try {
           const rawBody = await request.text();
           const signature = request.headers.get("x-razorpay-signature") || "";
-          const webhookSecret = process.env["RAZORPAY_WEBHOOK_SECRET"] || process.env["RAZORPAY_KEY_SECRET"] || "";
+          const webhookSecret = (process.env["RAZORPAY_WEBHOOK_SECRET"] || process.env["RAZORPAY_KEY_SECRET"] || "")
+            .replace(/[\s\u200B-\u200D\u2028\u2029\uFEFF]/g, "")
+            .trim();
 
           // Verify signature if secret is configured
           if (webhookSecret) {

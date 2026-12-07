@@ -575,15 +575,17 @@ export const placeOrder = createServerFn({ method: "POST" })
 
     let razorpay: { orderId: string; keyId: string; amount: number } | null = null;
     if (data.paymentMethod === "razorpay") {
-      const keyId = process.env["RAZORPAY_KEY_ID"];
-      const keySecret = process.env["RAZORPAY_KEY_SECRET"];
+      const cleanEnv = (v?: string) => (v || "").replace(/[\s\u200B-\u200D\u2028\u2029\uFEFF]/g, "").trim();
+      const keyId = cleanEnv(process.env["RAZORPAY_KEY_ID"]);
+      const keySecret = cleanEnv(process.env["RAZORPAY_KEY_SECRET"]);
       if (!keyId || !keySecret) throw new Error("Online payment is not configured yet. Please choose cash on delivery.");
 
+      const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`, "utf8").toString("base64")}`;
       const res = await fetch("https://api.razorpay.com/v1/orders", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}`,
+          Authorization: authHeader,
         },
         body: JSON.stringify({
           amount: Math.round(Number(orderRecord.total) * 100),
@@ -592,7 +594,19 @@ export const placeOrder = createServerFn({ method: "POST" })
         }),
       });
 
-      if (!res.ok) throw new Error("Payment gateway could not initialize payment. Please try again.");
+      if (!res.ok) {
+        let errDetail = "";
+        try {
+          const errBody = (await res.json()) as { error?: { description?: string; code?: string } };
+          errDetail = errBody?.error?.description || errBody?.error?.code || "";
+        } catch {}
+        console.error("[Razorpay Order Init Failed]", res.status, errDetail);
+        throw new Error(
+          errDetail
+            ? `Payment gateway error: ${errDetail}`
+            : `Payment gateway could not initialize payment (HTTP ${res.status}). Please try again.`
+        );
+      }
       const rp = (await res.json()) as { id: string; amount: number };
 
       try {
@@ -638,7 +652,7 @@ export const confirmPayment = createServerFn({ method: "POST" })
     }) => data,
   )
   .handler(async ({ data }) => {
-    const keySecret = process.env["RAZORPAY_KEY_SECRET"];
+    const keySecret = (process.env["RAZORPAY_KEY_SECRET"] || "").replace(/[\s\u200B-\u200D\u2028\u2029\uFEFF]/g, "").trim();
     if (!keySecret) throw new Error("Online payment is not configured.");
 
     const { createHmac } = await import("crypto");
@@ -819,10 +833,15 @@ export const confirmPayment = createServerFn({ method: "POST" })
   });
 
 // 4. Payment Gateway Config
-export const getPaymentConfig = createServerFn({ method: "GET" }).handler(async () => ({
-  razorpayEnabled: Boolean(process.env["RAZORPAY_KEY_ID"] && process.env["RAZORPAY_KEY_SECRET"]),
-  keyId: process.env["RAZORPAY_KEY_ID"] || null,
-}));
+export const getPaymentConfig = createServerFn({ method: "GET" }).handler(async () => {
+  const cleanEnv = (v?: string) => (v || "").replace(/[\s\u200B-\u200D\u2028\u2029\uFEFF]/g, "").trim();
+  const keyId = cleanEnv(process.env["RAZORPAY_KEY_ID"]);
+  const keySecret = cleanEnv(process.env["RAZORPAY_KEY_SECRET"]);
+  return {
+    razorpayEnabled: Boolean(keyId && keySecret),
+    keyId: keyId || null,
+  };
+});
 
 // 5. Customer Order Lookup (for Order Details & Tracking)
 export const lookupOrder = createServerFn({ method: "POST" })

@@ -141,8 +141,9 @@ export const createBooking = createServerFn({ method: "POST" })
     } catch {}
 
     const reference = `VBC-${Math.floor(100000 + Math.random() * 900000)}`;
-    const keyId = process.env["RAZORPAY_KEY_ID"];
-    const keySecret = process.env["RAZORPAY_KEY_SECRET"];
+    const cleanEnv = (v?: string) => (v || "").replace(/[\s\u200B-\u200D\u2028\u2029\uFEFF]/g, "").trim();
+    const keyId = cleanEnv(process.env["RAZORPAY_KEY_ID"]);
+    const keySecret = cleanEnv(process.env["RAZORPAY_KEY_SECRET"]);
     const isRazorpayConfigured = Boolean(keyId && keySecret);
 
     let row = {
@@ -256,7 +257,7 @@ Booked at: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} I
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}`,
+          Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`, "utf8").toString("base64")}`,
         },
         body: JSON.stringify({ amount: Math.round(amount * 100), currency: "INR", receipt: reference }),
       });
@@ -299,7 +300,7 @@ export const confirmBookingPayment = createServerFn({ method: "POST" })
       data,
   )
   .handler(async ({ data }) => {
-    const keySecret = process.env["RAZORPAY_KEY_SECRET"];
+    const keySecret = (process.env["RAZORPAY_KEY_SECRET"] || "").replace(/[\s\u200B-\u200D\u2028\u2029\uFEFF]/g, "").trim();
     if (!keySecret) throw new Error("Online payment is not configured.");
     const { createHmac } = await import("crypto");
     const expected = createHmac("sha256", keySecret)

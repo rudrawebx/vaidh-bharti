@@ -278,9 +278,10 @@ export const quoteCart = createServerFn({ method: "POST" })
   });
 
 async function syncOrderToHostingerMysql(orderRecord: any, lines: any[]) {
-  try {
+  const runInsert = async () => {
     const { getDbPool } = await import("@/integrations/mysql/client.server");
     const pool = getDbPool();
+    const invoiceDate = orderRecord.invoice_date ? new Date(orderRecord.invoice_date) : new Date();
     await pool.execute(
       `INSERT INTO \`orders\` (
         \`id\`, \`order_number\`, \`invoice_number\`, \`invoice_date\`, \`customer_name\`, \`phone\`, \`email\`,
@@ -293,7 +294,7 @@ async function syncOrderToHostingerMysql(orderRecord: any, lines: any[]) {
         orderRecord.id,
         orderRecord.order_number,
         orderRecord.invoice_number || null,
-        orderRecord.invoice_date || new Date(),
+        invoiceDate,
         orderRecord.customer_name,
         orderRecord.phone,
         orderRecord.email || null,
@@ -332,8 +333,25 @@ async function syncOrderToHostingerMysql(orderRecord: any, lines: any[]) {
         ]
       );
     }
+  };
+
+  try {
+    await runInsert();
+    return true;
   } catch (err: any) {
+    if (err?.code === "ER_NO_SUCH_TABLE") {
+      try {
+        const { runSchemaMigration } = await import("@/integrations/mysql/client.server");
+        await runSchemaMigration();
+        await runInsert();
+        return true;
+      } catch (retryErr: any) {
+        console.warn("[Hostinger MySQL Sync Retry Error]:", retryErr.message);
+        return false;
+      }
+    }
     console.warn("[Hostinger MySQL Sync Notice]:", err.message);
+    return false;
   }
 }
 
@@ -423,36 +441,6 @@ export const placeOrder = createServerFn({ method: "POST" })
           })),
         );
 
-        // Sync order to Hostinger MySQL
-        await syncOrderToHostingerMysql(
-          {
-            id: order.id,
-            order_number: orderNumber,
-            invoice_number: invoiceNumber,
-            invoice_date: nowIso,
-            customer_name: c.name,
-            phone: c.phone,
-            email: c.email || null,
-            address_line1: c.address1,
-            address_line2: c.address2 || null,
-            city: c.city,
-            state: c.state,
-            pincode: c.pincode,
-            payment_method: data.paymentMethod,
-            payment_status: initialPaymentStatus,
-            status: initialStatus,
-            subtotal: priced.subtotal,
-            discount_amount: priced.discount,
-            shipping_amount: priced.shipping,
-            tax_amount: priced.tax,
-            total: priced.total,
-            coupon_code: priced.couponCode,
-            notes: c.notes || null,
-            audit_log: initialAudit,
-          },
-          priced.lines
-        );
-
         // If coupon applied, increment usage count
         if (priced.couponCode) {
           try {
@@ -468,42 +456,78 @@ export const placeOrder = createServerFn({ method: "POST" })
           } catch {}
         }
 
-        // If COD: deduct stock and dispatch notifications immediately
         if (isCod) {
           await deductStockForOrder(supabaseAdmin, priced.lines);
-
-          const { dispatchAllOrderNotifications } = await import("./notifications.server");
-          await dispatchAllOrderNotifications({
-            orderId: order.id,
-            orderNumber: order.order_number,
-            invoiceNumber: order.invoice_number,
-            customerName: c.name,
-            customerEmail: c.email,
-            customerPhone: c.phone,
-            address: `${c.address1}${c.address2 ? `, ${c.address2}` : ""}`,
-            city: c.city,
-            state: c.state,
-            pincode: c.pincode,
-            items: priced.lines.map((l) => ({
-              name: l.name,
-              variantLabel: l.variantLabel,
-              qty: l.qty,
-              unitPrice: l.unitPrice,
-            })),
-            subtotal: priced.subtotal,
-            shipping: priced.shipping,
-            discount: priced.discount,
-            tax: priced.tax,
-            total: priced.total,
-            paymentMethod: "Cash on Delivery",
-            paymentStatus: "Unpaid / Due on Delivery",
-            orderStatus: "confirmed",
-            notes: c.notes,
-          });
         }
       }
     } catch (dbErr) {
-      console.warn("Could not save order to database:", dbErr);
+      console.warn("Could not save order to Supabase:", dbErr);
+    }
+
+    // Always persist order to Hostinger MySQL (works even if Supabase is not configured)
+    await syncOrderToHostingerMysql(
+      {
+        id: orderRecord.id,
+        order_number: orderRecord.order_number,
+        invoice_number: orderRecord.invoice_number,
+        invoice_date: nowIso,
+        customer_name: c.name,
+        phone: c.phone,
+        email: c.email || null,
+        address_line1: c.address1,
+        address_line2: c.address2 || null,
+        city: c.city,
+        state: c.state,
+        pincode: c.pincode,
+        payment_method: data.paymentMethod,
+        payment_status: initialPaymentStatus,
+        status: initialStatus,
+        subtotal: priced.subtotal,
+        discount_amount: priced.discount,
+        shipping_amount: priced.shipping,
+        tax_amount: priced.tax,
+        total: priced.total,
+        coupon_code: priced.couponCode,
+        notes: c.notes || null,
+        audit_log: initialAudit,
+      },
+      priced.lines
+    );
+
+    // If COD: always dispatch notifications immediately
+    if (isCod) {
+      try {
+        const { dispatchAllOrderNotifications } = await import("./notifications.server");
+        await dispatchAllOrderNotifications({
+          orderId: orderRecord.id,
+          orderNumber: orderRecord.order_number,
+          invoiceNumber: orderRecord.invoice_number,
+          customerName: c.name,
+          customerEmail: c.email,
+          customerPhone: c.phone,
+          address: `${c.address1}${c.address2 ? `, ${c.address2}` : ""}`,
+          city: c.city,
+          state: c.state,
+          pincode: c.pincode,
+          items: priced.lines.map((l) => ({
+            name: l.name,
+            variantLabel: l.variantLabel,
+            qty: l.qty,
+            unitPrice: l.unitPrice,
+          })),
+          subtotal: priced.subtotal,
+          shipping: priced.shipping,
+          discount: priced.discount,
+          tax: priced.tax,
+          total: priced.total,
+          paymentMethod: "Cash on Delivery",
+          paymentStatus: "Unpaid / Due on Delivery",
+          orderStatus: "confirmed",
+          notes: c.notes,
+        });
+      } catch (notifErr) {
+        console.warn("COD order notification error:", notifErr);
+      }
     }
 
     let razorpay: { orderId: string; keyId: string; amount: number } | null = null;
@@ -727,11 +751,36 @@ export const updateAdminOrderStatus = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    const { data: order } = await supabaseAdmin
-      .from("orders")
-      .select("*, order_items(*)")
-      .eq("id", data.orderId)
-      .maybeSingle();
+    let order: any = null;
+    let foundInSupabase = false;
+    try {
+      const { data: sbOrder } = await supabaseAdmin
+        .from("orders")
+        .select("*, order_items(*)")
+        .eq("id", data.orderId)
+        .maybeSingle();
+      if (sbOrder) {
+        order = sbOrder;
+        foundInSupabase = true;
+      }
+    } catch {}
+
+    if (!order) {
+      try {
+        const { queryOne, query: myQuery } = await import("@/integrations/mysql/client.server");
+        const myOrder = await queryOne<any>("SELECT * FROM `orders` WHERE `id` = ?", [data.orderId]);
+        if (myOrder) {
+          const items = await myQuery<any>("SELECT * FROM `order_items` WHERE `order_id` = ?", [myOrder.id]);
+          order = {
+            ...myOrder,
+            audit_log: typeof myOrder.audit_log === "string" ? JSON.parse(myOrder.audit_log) : myOrder.audit_log,
+            order_items: items,
+          };
+        }
+      } catch (err: any) {
+        console.warn("Hostinger MySQL updateAdminOrderStatus lookup notice:", err.message);
+      }
+    }
 
     if (!order) throw new Error("Order not found.");
 
@@ -767,8 +816,30 @@ export const updateAdminOrderStatus = createServerFn({ method: "POST" })
 
     patch.audit_log = [...existingAudit, auditEntry];
 
-    const { error } = await supabaseAdmin.from("orders").update(patch).eq("id", data.orderId);
-    if (error) throw new Error("Could not update order: " + error.message);
+    if (foundInSupabase) {
+      const { error } = await supabaseAdmin.from("orders").update(patch).eq("id", data.orderId);
+      if (error) throw new Error("Could not update order: " + error.message);
+    }
+
+    // Also update Hostinger MySQL
+    try {
+      const { execute } = await import("@/integrations/mysql/client.server");
+      const fields: string[] = [];
+      const values: any[] = [];
+      for (const [k, v] of Object.entries(patch)) {
+        fields.push(`\`${k}\` = ?`);
+        values.push(k === "audit_log" ? JSON.stringify(v) : v);
+      }
+      if (fields.length > 0) {
+        values.push(data.orderId);
+        await execute(`UPDATE \`orders\` SET ${fields.join(", ")} WHERE \`id\` = ?`, values);
+      }
+    } catch (myErr: any) {
+      if (!foundInSupabase) {
+        throw new Error("Could not update order in Hostinger MySQL: " + myErr.message);
+      }
+      console.warn("Hostinger MySQL order update sync notice:", myErr.message);
+    }
 
     // If order was just marked 'shipped' with tracking, dispatch shipping update notification
     if (data.status === "shipped" && data.trackingNumber && order.email) {

@@ -575,39 +575,13 @@ export const placeOrder = createServerFn({ method: "POST" })
 
     let razorpay: { orderId: string; keyId: string; amount: number } | null = null;
     if (data.paymentMethod === "razorpay") {
-      const cleanEnv = (v?: string) => (v || "").replace(/[\s\u200B-\u200D\u2028\u2029\uFEFF]/g, "").trim();
-      const keyId = cleanEnv(process.env["RAZORPAY_KEY_ID"]);
-      const keySecret = cleanEnv(process.env["RAZORPAY_KEY_SECRET"]);
-      if (!keyId || !keySecret) throw new Error("Online payment is not configured yet. Please choose cash on delivery.");
-
-      const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`, "utf8").toString("base64")}`;
-      const res = await fetch("https://api.razorpay.com/v1/orders", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: authHeader,
-        },
-        body: JSON.stringify({
-          amount: Math.round(Number(orderRecord.total) * 100),
-          currency: "INR",
-          receipt: orderRecord.order_number,
-        }),
+      const { createRazorpayOrder } = await import("./razorpay.server");
+      const rp = await createRazorpayOrder({
+        amountInPaise: Math.round(Number(orderRecord.total) * 100),
+        receipt: orderRecord.order_number,
+        notes: { order_number: orderRecord.order_number },
       });
-
-      if (!res.ok) {
-        let errDetail = "";
-        try {
-          const errBody = (await res.json()) as { error?: { description?: string; code?: string } };
-          errDetail = errBody?.error?.description || errBody?.error?.code || "";
-        } catch {}
-        console.error("[Razorpay Order Init Failed]", res.status, errDetail);
-        throw new Error(
-          errDetail
-            ? `Payment gateway error: ${errDetail}`
-            : `Payment gateway could not initialize payment (HTTP ${res.status}). Please try again.`
-        );
-      }
-      const rp = (await res.json()) as { id: string; amount: number };
+      const keyId = rp.keyId;
 
       try {
         await supabaseAdmin

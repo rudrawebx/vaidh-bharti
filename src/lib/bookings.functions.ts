@@ -253,31 +253,26 @@ Booked at: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} I
 
     // Initiate Razorpay order
     try {
-      const res = await fetch("https://api.razorpay.com/v1/orders", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`, "utf8").toString("base64")}`,
-        },
-        body: JSON.stringify({ amount: Math.round(amount * 100), currency: "INR", receipt: reference }),
+      const { createRazorpayOrder } = await import("./razorpay.server");
+      const rp = await createRazorpayOrder({
+        amountInPaise: Math.round(amount * 100),
+        receipt: reference,
+        notes: { booking_reference: reference },
       });
-      if (res.ok) {
-        const rp = (await res.json()) as { id: string; amount: number };
-        try {
-          const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-          await supabaseAdmin.from("bookings").update({ razorpay_order_id: rp.id }).eq("id", row.id);
-        } catch {}
-        return {
-          reference: row.reference,
-          booking_date: row.booking_date,
-          slot_time: row.slot_time,
-          consultation_type: row.consultation_type,
-          amount,
-          payAtClinic: false,
-          whatsappText,
-          razorpay: { orderId: rp.id, keyId, amount: rp.amount },
-        };
-      }
+      try {
+        const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+        await supabaseAdmin.from("bookings").update({ razorpay_order_id: rp.id }).eq("id", row.id);
+      } catch {}
+      return {
+        reference: row.reference,
+        booking_date: row.booking_date,
+        slot_time: row.slot_time,
+        consultation_type: row.consultation_type,
+        amount,
+        payAtClinic: false,
+        whatsappText,
+        razorpay: { orderId: rp.id, keyId: rp.keyId, amount: rp.amount },
+      };
     } catch (e) {
       console.warn("Razorpay order creation failed, falling back to pay-at-clinic:", e);
     }

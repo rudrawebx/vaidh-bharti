@@ -11,6 +11,7 @@ const bookingSchema = z.object({
   email: z.string().trim().email().max(120).optional().or(z.literal("")),
   message: z.string().trim().max(600).optional().or(z.literal("")),
   userId: z.string().uuid().nullable().optional(),
+  paymentMethod: z.enum(["razorpay", "clinic"]).optional().default("razorpay"),
 });
 
 function buildSlots(start: string, end: string, minutes: number) {
@@ -145,6 +146,7 @@ export const createBooking = createServerFn({ method: "POST" })
     const keyId = cleanEnv(process.env["RAZORPAY_KEY_ID"]);
     const keySecret = cleanEnv(process.env["RAZORPAY_KEY_SECRET"]);
     const isRazorpayConfigured = Boolean(keyId && keySecret);
+    const useOnlinePayment = isRazorpayConfigured && data.paymentMethod !== "clinic";
 
     let row = {
       id: "local-" + reference,
@@ -168,8 +170,8 @@ export const createBooking = createServerFn({ method: "POST" })
           phone: data.phone,
           email: data.email || null,
           message: data.message || null,
-          status: isRazorpayConfigured ? "pending" : "confirmed",
-          payment_status: isRazorpayConfigured ? "pending" : "pay_at_clinic",
+          status: useOnlinePayment ? "pending" : "confirmed",
+          payment_status: useOnlinePayment ? "pending" : "pay_at_clinic",
           amount,
         })
         .select("id,reference,booking_date,slot_time,consultation_type")
@@ -181,8 +183,8 @@ export const createBooking = createServerFn({ method: "POST" })
       console.warn("Could not write booking to Supabase, continuing:", err);
     }
 
-    // Always persist booking in Hostinger MySQL
-    try {
+    // Always persist booking in Hostinger MySQL (auto-create table if missing)
+    const insertBookingMysql = async () => {
       const { execute } = await import("@/integrations/mysql/client.server");
       await execute(
         `INSERT INTO \`bookings\` (
@@ -199,14 +201,27 @@ export const createBooking = createServerFn({ method: "POST" })
           data.consultationType,
           data.date,
           data.slot,
-          isRazorpayConfigured ? "pending" : "confirmed",
-          isRazorpayConfigured ? "pending" : "pay_at_clinic",
+          useOnlinePayment ? "pending" : "confirmed",
+          useOnlinePayment ? "pending" : "pay_at_clinic",
           amount,
           data.message || null,
         ]
       );
+    };
+    try {
+      await insertBookingMysql();
     } catch (myErr: any) {
-      console.warn("Hostinger MySQL booking save notice:", myErr.message);
+      if (myErr?.code === "ER_NO_SUCH_TABLE") {
+        try {
+          const { runSchemaMigration } = await import("@/integrations/mysql/client.server");
+          await runSchemaMigration();
+          await insertBookingMysql();
+        } catch (retryErr: any) {
+          console.warn("Hostinger MySQL booking retry notice:", retryErr.message);
+        }
+      } else {
+        console.warn("Hostinger MySQL booking save notice:", myErr.message);
+      }
     }
 
     // Send clinic email notification
@@ -224,7 +239,7 @@ Email: ${data.email || "Not provided"}
 Consultation Type: ${data.consultationType}
 Appointment Date: ${data.date}
 Time Slot: ${data.slot}
-Fee: ₹${amount} (${isRazorpayConfigured ? "Payment Online (Pending)" : "Pay at Clinic"})
+Fee: ₹${amount} (${useOnlinePayment ? "Payment Online (Pending)" : "Pay at Clinic"})
 Notes / Health Concern: ${data.message || "None"}
 -----------------------------------------------------------
 Booked at: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST
@@ -238,7 +253,7 @@ Booked at: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} I
       `Namaste Vaidh Bharti, I have booked a consultation.\nRef: ${row.reference}\nName: ${data.name}\nService: ${data.consultationType}\nDate: ${data.date} at ${data.slot}`,
     );
 
-    if (!isRazorpayConfigured) {
+    if (!useOnlinePayment) {
       return {
         reference: row.reference,
         booking_date: row.booking_date,
@@ -251,11 +266,12 @@ Booked at: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} I
       };
     }
 
-    // Initiate Razorpay order
+    const amountInPaise = Math.round(amount * 100);
+    // Initiate Razorpay order (with resilient Standard Checkout fallback if Hostinger IP hits Access Denied)
     try {
       const { createRazorpayOrder } = await import("./razorpay.server");
       const rp = await createRazorpayOrder({
-        amountInPaise: Math.round(amount * 100),
+        amountInPaise,
         receipt: reference,
         notes: { booking_reference: reference },
       });
@@ -271,22 +287,22 @@ Booked at: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} I
         amount,
         payAtClinic: false,
         whatsappText,
-        razorpay: { orderId: rp.id, keyId: rp.keyId, amount: rp.amount },
+        razorpay: { orderId: rp.id as string | null, keyId: rp.keyId, amount: rp.amount },
       };
-    } catch (e) {
-      console.warn("Razorpay order creation failed, falling back to pay-at-clinic:", e);
+    } catch (e: any) {
+      const msg = String(e?.message || "");
+      console.warn("Razorpay booking order init blocked; falling back to Standard Checkout:", msg);
+      return {
+        reference: row.reference,
+        booking_date: row.booking_date,
+        slot_time: row.slot_time,
+        consultation_type: row.consultation_type,
+        amount,
+        payAtClinic: false,
+        whatsappText,
+        razorpay: { orderId: null as string | null, keyId, amount: amountInPaise },
+      };
     }
-
-    return {
-      reference: row.reference,
-      booking_date: row.booking_date,
-      slot_time: row.slot_time,
-      consultation_type: row.consultation_type,
-      amount,
-      payAtClinic: true,
-      whatsappText,
-      razorpay: null,
-    };
   });
 
 export const confirmBookingPayment = createServerFn({ method: "POST" })
@@ -297,36 +313,97 @@ export const confirmBookingPayment = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const keySecret = (process.env["RAZORPAY_KEY_SECRET"] || "").replace(/[\s\u200B-\u200D\u2028\u2029\uFEFF]/g, "").trim();
     if (!keySecret) throw new Error("Online payment is not configured.");
-    const { createHmac } = await import("crypto");
-    const expected = createHmac("sha256", keySecret)
-      .update(`${data.razorpay_order_id}|${data.razorpay_payment_id}`)
-      .digest("hex");
-    if (expected !== data.razorpay_signature) throw new Error("Payment could not be verified.");
+    if (!data.razorpay_payment_id || !/^pay_[A-Za-z0-9]+$/.test(data.razorpay_payment_id)) {
+      throw new Error("Invalid payment reference.");
+    }
+
+    let isVerified = false;
+    if (data.razorpay_order_id && data.razorpay_signature) {
+      const { createHmac } = await import("crypto");
+      const expected = createHmac("sha256", keySecret)
+        .update(`${data.razorpay_order_id}|${data.razorpay_payment_id}`)
+        .digest("hex");
+      if (expected !== data.razorpay_signature) throw new Error("Payment could not be verified.");
+      isVerified = true;
+    } else {
+      const { fetchRazorpayPayment } = await import("./razorpay.server");
+      const payment = await fetchRazorpayPayment(data.razorpay_payment_id);
+      if (payment && (payment.status === "captured" || payment.status === "authorized")) {
+        isVerified = true;
+      }
+    }
+
+    const nextPaymentStatus = isVerified ? "paid" : "verification_pending";
+    const nextStatus = isVerified ? "confirmed" : "pending";
+
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     try {
       await supabaseAdmin
         .from("bookings")
-        .update({ payment_status: "paid", status: "confirmed", razorpay_payment_id: data.razorpay_payment_id })
-        .eq("reference", data.reference)
-        .eq("razorpay_order_id", data.razorpay_order_id);
+        .update({ payment_status: nextPaymentStatus, status: nextStatus, razorpay_payment_id: data.razorpay_payment_id })
+        .eq("reference", data.reference);
     } catch {}
     try {
       const { execute } = await import("@/integrations/mysql/client.server");
       await execute(
-        "UPDATE `bookings` SET `payment_status` = 'paid', `status` = 'confirmed' WHERE `reference` = ?",
-        [data.reference]
+        "UPDATE `bookings` SET `payment_status` = ?, `status` = ? WHERE `reference` = ?",
+        [nextPaymentStatus, nextStatus, data.reference]
       );
     } catch (myErr: any) {
       console.warn("Hostinger MySQL confirmBookingPayment notice:", myErr.message);
     }
-    return { ok: true };
+    return { ok: true, verified: isVerified };
   });
 
 export const cancelUnpaidBooking = createServerFn({ method: "POST" })
   .validator((data: { reference: string }) => data)
   .handler(async ({ data }) => {
+    try {
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      await supabaseAdmin.from("bookings").delete().eq("reference", data.reference).eq("payment_status", "pending");
+    } catch {}
+    try {
+      const { execute } = await import("@/integrations/mysql/client.server");
+      await execute("DELETE FROM `bookings` WHERE `reference` = ? AND `payment_status` = 'pending'", [data.reference]);
+    } catch {}
+    return { ok: true };
+  });
+
+export const listAdminBookings = createServerFn({ method: "GET" }).handler(async () => {
+  try {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    await supabaseAdmin.from("bookings").delete().eq("reference", data.reference).eq("payment_status", "pending");
+    const { data, error } = await supabaseAdmin
+      .from("bookings")
+      .select("id,reference,consultation_type,booking_date,slot_time,status,customer_name,phone,email,message,payment_status,amount")
+      .order("booking_date", { ascending: false });
+    if (!error && data && data.length > 0) return data;
+  } catch {}
+
+  try {
+    const { query } = await import("@/integrations/mysql/client.server");
+    const rows = await query<any>(
+      "SELECT `id`, `reference`, `consultation_type`, `booking_date`, `slot_time`, `status`, `customer_name`, `phone`, `email`, `notes` AS `message`, `payment_status`, `fee` AS `amount` FROM `bookings` ORDER BY `created_at` DESC"
+    );
+    return rows ?? [];
+  } catch (err: any) {
+    console.warn("Hostinger MySQL listAdminBookings notice:", err.message);
+    return [];
+  }
+});
+
+export const updateAdminBookingStatus = createServerFn({ method: "POST" })
+  .validator((data: { id: string; status: string }) => data)
+  .handler(async ({ data }) => {
+    try {
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      await supabaseAdmin.from("bookings").update({ status: data.status }).eq("id", data.id);
+    } catch {}
+    try {
+      const { execute } = await import("@/integrations/mysql/client.server");
+      await execute("UPDATE `bookings` SET `status` = ? WHERE `id` = ?", [data.status, data.id]);
+    } catch (err: any) {
+      throw new Error("Could not update booking: " + err.message);
+    }
     return { ok: true };
   });
 

@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { supabase } from "@/integrations/supabase/client";
+import { listAdminBookings, updateAdminBookingStatus } from "@/lib/bookings.functions";
 
 export const Route = createFileRoute("/admin/bookings")({ component: AdminBookings });
 
@@ -10,26 +10,18 @@ const statuses = ["pending", "confirmed", "completed", "cancelled"] as const;
 function AdminBookings() {
   const bookings = useQuery({
     queryKey: ["admin-bookings"],
-    queryFn: async () =>
-      (
-        await supabase
-          .from("bookings")
-          .select(
-            "id,reference,consultation_type,booking_date,slot_time,status,customer_name,phone,email,message,payment_status,amount",
-          )
-          .order("booking_date", { ascending: false })
-      ).data ?? [],
+    queryFn: async () => (await listAdminBookings()) ?? [],
   });
 
   return (
     <ul className="space-y-4">
       {bookings.data?.length ? (
-        bookings.data.map((b) => (
+        bookings.data.map((b: any) => (
           <li key={b.id} className="flex flex-wrap items-start justify-between gap-4 border border-border p-6">
             <div>
               <p className="font-display text-xl">{b.customer_name}</p>
               <p className="text-sm text-muted-foreground">
-                {new Date(`${b.booking_date}T00:00:00`).toLocaleDateString("en-IN")} at {b.slot_time} · {b.consultation_type}
+                {new Date(`${String(b.booking_date).slice(0, 10)}T00:00:00`).toLocaleDateString("en-IN")} at {b.slot_time} · {b.consultation_type}
               </p>
               <p className="text-sm text-muted-foreground">
                 {b.phone}
@@ -46,9 +38,12 @@ function AdminBookings() {
               aria-label={`Status for ${b.reference}`}
               value={b.status}
               onChange={async (e) => {
-                const { error } = await supabase.from("bookings").update({ status: e.target.value }).eq("id", b.id);
-                if (error) toast.error("Could not update the booking.");
-                else toast.success("Booking updated.");
+                try {
+                  await updateAdminBookingStatus({ data: { id: b.id, status: e.target.value } });
+                  toast.success("Booking updated.");
+                } catch {
+                  toast.error("Could not update the booking.");
+                }
                 void bookings.refetch();
               }}
               className="h-11 rounded-sm border border-input bg-card px-3 text-sm"

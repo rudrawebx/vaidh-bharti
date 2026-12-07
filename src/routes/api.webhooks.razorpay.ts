@@ -56,8 +56,50 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
           const rzpOrderId = paymentEntity?.order_id || orderEntity?.id;
           const rzpPaymentId = paymentEntity?.id;
           const orderReceipt = orderEntity?.receipt || paymentEntity?.notes?.order_number;
+          const bookingReference = paymentEntity?.notes?.booking_reference || (orderReceipt?.startsWith("VBC-") ? orderReceipt : null);
 
-          console.log(`[Razorpay Webhook] Received event: ${event} for order: ${rzpOrderId || orderReceipt}`);
+          console.log(`[Razorpay Webhook] Received event: ${event} for order: ${rzpOrderId || orderReceipt || bookingReference}`);
+
+          // Handle Consultation Booking Payments (VBC-...)
+          if (bookingReference) {
+            if (event === "payment.captured" || event === "order.paid") {
+              try {
+                await supabaseAdmin
+                  .from("bookings")
+                  .update({ payment_status: "paid", status: "confirmed", razorpay_payment_id: rzpPaymentId || null })
+                  .eq("reference", bookingReference);
+              } catch {}
+              try {
+                const { execute } = await import("@/integrations/mysql/client.server");
+                await execute(
+                  "UPDATE `bookings` SET `payment_status` = 'paid', `status` = 'confirmed' WHERE `reference` = ?",
+                  [bookingReference]
+                );
+              } catch (myErr: any) {
+                console.warn("[Razorpay Webhook] Booking MySQL update notice:", myErr.message);
+              }
+              return new Response(JSON.stringify({ received: true, booking: bookingReference, status: "confirmed" }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            if (event === "payment.failed") {
+              try {
+                await supabaseAdmin
+                  .from("bookings")
+                  .update({ payment_status: "failed" })
+                  .eq("reference", bookingReference);
+              } catch {}
+              try {
+                const { execute } = await import("@/integrations/mysql/client.server");
+                await execute("UPDATE `bookings` SET `payment_status` = 'failed' WHERE `reference` = ?", [bookingReference]);
+              } catch {}
+              return new Response(JSON.stringify({ received: true, booking: bookingReference, status: "failed" }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+          }
 
           // Find corresponding order in Supabase or Hostinger MySQL
           if (!rzpOrderId && !orderReceipt && !rzpPaymentId) {

@@ -60,12 +60,14 @@ function BookPage() {
   const [type, setType] = React.useState("Ayurvedic Consultation");
   const [form, setForm] = React.useState({ name: "", phone: "", email: "", message: "" });
   const [busy, setBusy] = React.useState(false);
+  const [paymentMethod, setPaymentMethod] = React.useState<"razorpay" | "clinic">("razorpay");
   const [confirmed, setConfirmed] = React.useState<{
     reference: string;
     booking_date: string;
     slot_time: string;
     amount: number;
     payAtClinic?: boolean;
+    verified?: boolean;
     whatsappText?: string;
   } | null>(null);
 
@@ -99,6 +101,7 @@ function BookPage() {
           email: form.email,
           message: form.message,
           userId: user?.id ?? null,
+          paymentMethod: fee.data?.razorpayEnabled ? paymentMethod : "clinic",
         },
       });
 
@@ -123,13 +126,17 @@ function BookPage() {
         throw new Error("Could not open the payment window. Please try again.");
       }
 
-      const rp = new window.Razorpay!({
+      const rzpOptions: Record<string, unknown> = {
         key: res.razorpay.keyId,
         amount: res.razorpay.amount,
         currency: "INR",
         name: "Vaidh Bharti",
         description: `${res.consultation_type} · ${res.booking_date} ${res.slot_time}`,
-        order_id: res.razorpay.orderId,
+        notes: {
+          booking_reference: res.reference,
+          customer_name: form.name,
+          customer_phone: form.phone,
+        },
         prefill: { name: form.name, email: form.email, contact: form.phone },
         theme: { color: "#2f4438" },
         modal: {
@@ -141,7 +148,7 @@ function BookPage() {
         },
         handler: async (r: Record<string, string>) => {
           try {
-            await confirmBookingPayment({
+            const verifyRes = await confirmBookingPayment({
               data: {
                 reference: res.reference,
                 razorpay_order_id: r["razorpay_order_id"] ?? "",
@@ -155,6 +162,7 @@ function BookPage() {
               slot_time: res.slot_time,
               amount: res.amount,
               payAtClinic: false,
+              verified: verifyRes.verified,
               whatsappText: res.whatsappText,
             });
             void availability.refetch();
@@ -164,7 +172,11 @@ function BookPage() {
             setBusy(false);
           }
         },
-      });
+      };
+      if (res.razorpay.orderId) {
+        rzpOptions["order_id"] = res.razorpay.orderId;
+      }
+      const rp = new window.Razorpay!(rzpOptions);
       rp.open();
       return;
     } catch (err) {
@@ -193,7 +205,11 @@ function BookPage() {
               {confirmed.slot_time}. Our clinic team will call you to confirm.
             </p>
             <p className="mt-2 text-sm font-semibold text-foreground">
-              {confirmed.payAtClinic ? `Fee ${inr(confirmed.amount)} (Pay at Clinic)` : `Paid ${inr(confirmed.amount)}`}
+              {confirmed.payAtClinic
+                ? `Fee ${inr(confirmed.amount)} (Pay at Clinic)`
+                : confirmed.verified === false
+                  ? `Payment Received — Verifying (${inr(confirmed.amount)})`
+                  : `Paid Online ${inr(confirmed.amount)}`}
             </p>
 
             <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-4">
@@ -337,8 +353,57 @@ function BookPage() {
                   <dd>{inr(fee.data?.total ?? 354)}</dd>
                 </div>
               </dl>
+              <div className="mt-6 space-y-2 border-t border-border pt-6">
+                <p className="text-[11px] uppercase tracking-[0.16em] text-muted-foreground">Payment Method</p>
+                <label
+                  className={cn(
+                    "flex cursor-pointer items-start gap-3 rounded-sm border p-3 text-sm transition-colors",
+                    paymentMethod === "razorpay" && fee.data?.razorpayEnabled ? "border-gold bg-muted/30" : "border-border",
+                    !fee.data?.razorpayEnabled && "opacity-60",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="booking-payment"
+                    disabled={!fee.data?.razorpayEnabled}
+                    checked={paymentMethod === "razorpay" && Boolean(fee.data?.razorpayEnabled)}
+                    onChange={() => setPaymentMethod("razorpay")}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <span className="block font-medium">Pay Online (UPI, Cards, NetBanking)</span>
+                    <span className="block text-xs text-muted-foreground">
+                      {fee.data?.razorpayEnabled ? "Instant confirmation via Razorpay." : "Online payment unavailable right now."}
+                    </span>
+                  </span>
+                </label>
+                <label
+                  className={cn(
+                    "flex cursor-pointer items-start gap-3 rounded-sm border p-3 text-sm transition-colors",
+                    paymentMethod === "clinic" || !fee.data?.razorpayEnabled ? "border-gold bg-muted/30" : "border-border",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="booking-payment"
+                    checked={paymentMethod === "clinic" || !fee.data?.razorpayEnabled}
+                    onChange={() => setPaymentMethod("clinic")}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <span className="block font-medium">Pay at Clinic</span>
+                    <span className="block text-xs text-muted-foreground">Pay the consultation fee when you visit.</span>
+                  </span>
+                </label>
+              </div>
               <button type="submit" disabled={busy || !slot} className="mt-6 w-full rounded-sm bg-primary px-6 py-4 text-[12px] font-semibold uppercase tracking-[0.14em] text-primary-foreground disabled:opacity-60">
-                {busy ? "Opening payment…" : `Pay ${inr(fee.data?.total ?? 354)} & Confirm`}
+                {busy
+                  ? paymentMethod === "razorpay" && fee.data?.razorpayEnabled
+                    ? "Opening payment…"
+                    : "Booking slot…"
+                  : paymentMethod === "razorpay" && fee.data?.razorpayEnabled
+                    ? `Pay ${inr(fee.data?.total ?? 354)} Online & Confirm`
+                    : `Book Appointment (${inr(fee.data?.total ?? 354)} at Clinic)`}
               </button>
               <p className="mt-4 text-[11px] leading-relaxed text-muted-foreground">
                 {site.hours}. Your slot is confirmed once the consultation fee is paid online. For urgent medical

@@ -180,6 +180,34 @@ export const createBooking = createServerFn({ method: "POST" })
       console.warn("Could not write booking to Supabase, continuing:", err);
     }
 
+    // Always persist booking in Hostinger MySQL
+    try {
+      const { execute } = await import("@/integrations/mysql/client.server");
+      await execute(
+        `INSERT INTO \`bookings\` (
+          \`id\`, \`reference\`, \`customer_name\`, \`phone\`, \`email\`, \`consultation_type\`,
+          \`booking_date\`, \`slot_time\`, \`status\`, \`payment_status\`, \`fee\`, \`notes\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE \`status\` = VALUES(\`status\`), \`payment_status\` = VALUES(\`payment_status\`)`,
+        [
+          row.id,
+          row.reference,
+          data.name,
+          data.phone,
+          data.email || null,
+          data.consultationType,
+          data.date,
+          data.slot,
+          isRazorpayConfigured ? "pending" : "confirmed",
+          isRazorpayConfigured ? "pending" : "pay_at_clinic",
+          amount,
+          data.message || null,
+        ]
+      );
+    } catch (myErr: any) {
+      console.warn("Hostinger MySQL booking save notice:", myErr.message);
+    }
+
     // Send clinic email notification
     try {
       const { sendClinicEmailNotification } = await import("./notifications.server");
@@ -279,12 +307,22 @@ export const confirmBookingPayment = createServerFn({ method: "POST" })
       .digest("hex");
     if (expected !== data.razorpay_signature) throw new Error("Payment could not be verified.");
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { error } = await supabaseAdmin
-      .from("bookings")
-      .update({ payment_status: "paid", status: "confirmed", razorpay_payment_id: data.razorpay_payment_id })
-      .eq("reference", data.reference)
-      .eq("razorpay_order_id", data.razorpay_order_id);
-    if (error) throw new Error(error.message);
+    try {
+      await supabaseAdmin
+        .from("bookings")
+        .update({ payment_status: "paid", status: "confirmed", razorpay_payment_id: data.razorpay_payment_id })
+        .eq("reference", data.reference)
+        .eq("razorpay_order_id", data.razorpay_order_id);
+    } catch {}
+    try {
+      const { execute } = await import("@/integrations/mysql/client.server");
+      await execute(
+        "UPDATE `bookings` SET `payment_status` = 'paid', `status` = 'confirmed' WHERE `reference` = ?",
+        [data.reference]
+      );
+    } catch (myErr: any) {
+      console.warn("Hostinger MySQL confirmBookingPayment notice:", myErr.message);
+    }
     return { ok: true };
   });
 

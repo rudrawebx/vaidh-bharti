@@ -605,6 +605,17 @@ export const placeOrder = createServerFn({ method: "POST" })
           .eq("id", orderRecord.id);
       } catch {}
 
+      // Save Razorpay order ID in Hostinger MySQL
+      try {
+        const { execute } = await import("@/integrations/mysql/client.server");
+        await execute(
+          "UPDATE `orders` SET `payment_gateway_order_id` = ?, `payment_gateway_payload` = ? WHERE `order_number` = ?",
+          [rp.id, JSON.stringify({ razorpay_order_id: rp.id }), orderRecord.order_number]
+        );
+      } catch (myErr: any) {
+        console.warn("[Hostinger MySQL Razorpay Order ID Sync Notice]:", myErr.message);
+      }
+
       razorpay = { orderId: rp.id, keyId, amount: rp.amount };
     }
 
@@ -641,12 +652,40 @@ export const confirmPayment = createServerFn({ method: "POST" })
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    // Fetch existing order to prevent duplicate processing (idempotency)
-    const { data: order } = await supabaseAdmin
-      .from("orders")
-      .select("*, order_items(*)")
-      .eq("order_number", data.orderNumber)
-      .maybeSingle();
+    // Fetch existing order from Supabase or Hostinger MySQL (idempotency)
+    let order: any = null;
+    let foundInSupabase = false;
+    try {
+      const { data: sbOrder } = await supabaseAdmin
+        .from("orders")
+        .select("*, order_items(*)")
+        .eq("order_number", data.orderNumber)
+        .maybeSingle();
+      if (sbOrder) {
+        order = sbOrder;
+        foundInSupabase = true;
+      }
+    } catch {}
+
+    if (!order) {
+      try {
+        const { queryOne, query: myQuery } = await import("@/integrations/mysql/client.server");
+        const myOrder = await queryOne<any>(
+          "SELECT * FROM `orders` WHERE `order_number` = ? OR `payment_gateway_order_id` = ? LIMIT 1",
+          [data.orderNumber, data.razorpay_order_id]
+        );
+        if (myOrder) {
+          const items = await myQuery<any>("SELECT * FROM `order_items` WHERE `order_id` = ?", [myOrder.id]);
+          order = {
+            ...myOrder,
+            audit_log: typeof myOrder.audit_log === "string" ? JSON.parse(myOrder.audit_log) : myOrder.audit_log,
+            order_items: items,
+          };
+        }
+      } catch (myErr: any) {
+        console.warn("[Hostinger MySQL confirmPayment Lookup Notice]:", myErr.message);
+      }
+    }
 
     if (!order) throw new Error(`Order ${data.orderNumber} not found.`);
 
@@ -668,23 +707,55 @@ export const confirmPayment = createServerFn({ method: "POST" })
         razorpay_payment_id: data.razorpay_payment_id,
       },
     ];
+    const gatewayPayload = {
+      razorpay_order_id: data.razorpay_order_id,
+      razorpay_payment_id: data.razorpay_payment_id,
+      verified_at: nowIso,
+    };
 
-    await supabaseAdmin
-      .from("orders")
-      .update({
-        payment_status: "paid",
-        status: "confirmed",
-        razorpay_payment_id: data.razorpay_payment_id,
-        audit_log: updatedAudit,
-        payment_gateway_payload: {
-          razorpay_order_id: data.razorpay_order_id,
-          razorpay_payment_id: data.razorpay_payment_id,
-          verified_at: nowIso,
-        },
-      })
-      .eq("id", order.id);
+    if (foundInSupabase) {
+      try {
+        await supabaseAdmin
+          .from("orders")
+          .update({
+            payment_status: "paid",
+            status: "confirmed",
+            razorpay_payment_id: data.razorpay_payment_id,
+            audit_log: updatedAudit,
+            payment_gateway_payload: gatewayPayload,
+          })
+          .eq("id", order.id);
+      } catch {}
+    }
 
-    // Deduct stock for items
+    // Always update Hostinger MySQL
+    try {
+      const { execute } = await import("@/integrations/mysql/client.server");
+      await execute(
+        `UPDATE \`orders\`
+         SET \`payment_status\` = 'paid',
+             \`status\` = 'confirmed',
+             \`payment_gateway_order_id\` = ?,
+             \`payment_gateway_payment_id\` = ?,
+             \`payment_gateway_payload\` = ?,
+             \`audit_log\` = ?
+         WHERE \`order_number\` = ?`,
+        [
+          data.razorpay_order_id,
+          data.razorpay_payment_id,
+          JSON.stringify(gatewayPayload),
+          JSON.stringify(updatedAudit),
+          order.order_number,
+        ]
+      );
+    } catch (myErr: any) {
+      if (!foundInSupabase) {
+        throw new Error("Could not update paid order in Hostinger MySQL: " + myErr.message);
+      }
+      console.warn("[Hostinger MySQL confirmPayment Update Notice]:", myErr.message);
+    }
+
+    // Deduct stock for items (Supabase + Hostinger MySQL)
     const linesForDeduction = (order.order_items ?? []).map((i: any) => ({
       productId: i.product_id,
       slug: i.product_slug,
@@ -694,7 +765,26 @@ export const confirmPayment = createServerFn({ method: "POST" })
       qty: i.quantity,
       image: i.image_url,
     }));
-    await deductStockForOrder(supabaseAdmin, linesForDeduction);
+    if (foundInSupabase) {
+      await deductStockForOrder(supabaseAdmin, linesForDeduction);
+    }
+    try {
+      const { execute } = await import("@/integrations/mysql/client.server");
+      for (const line of linesForDeduction) {
+        if (line.productId) {
+          await execute(
+            "UPDATE `products` SET `stock` = GREATEST(0, `stock` - ?) WHERE `id` = ?",
+            [line.qty, line.productId]
+          );
+          if (line.variantLabel) {
+            await execute(
+              "UPDATE `product_variants` SET `stock` = GREATEST(0, `stock` - ?) WHERE `product_id` = ? AND `label` = ?",
+              [line.qty, line.productId, line.variantLabel]
+            );
+          }
+        }
+      }
+    } catch {}
 
     // Dispatch customer invoice email, admin alert, and WhatsApp
     try {

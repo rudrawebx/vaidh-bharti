@@ -33,7 +33,7 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
                 headers: { "Content-Type": "application/json" },
               });
             }
-          } else if (process.env.NODE_ENV === "production") {
+          } else if (process.env["NODE_ENV"] === "production") {
             console.warn("[Razorpay Webhook] RAZORPAY_WEBHOOK_SECRET not set in production!");
           }
 
@@ -57,22 +57,53 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
 
           console.log(`[Razorpay Webhook] Received event: ${event} for order: ${rzpOrderId || orderReceipt}`);
 
-          // Find corresponding order in database
-          let query = supabaseAdmin.from("orders").select("*, order_items(*)");
-          if (rzpOrderId) {
-            query = query.eq("payment_gateway_order_id", rzpOrderId);
-          } else if (orderReceipt) {
-            query = query.eq("order_number", orderReceipt);
-          } else {
+          // Find corresponding order in Supabase or Hostinger MySQL
+          if (!rzpOrderId && !orderReceipt) {
             return new Response(JSON.stringify({ received: true, ignored: "Missing order identifier" }), {
               status: 200,
               headers: { "Content-Type": "application/json" },
             });
           }
 
-          const { data: order, error: orderErr } = await query.maybeSingle();
+          let order: any = null;
+          let foundInSupabase = false;
+          try {
+            let query = supabaseAdmin.from("orders").select("*, order_items(*)");
+            if (rzpOrderId) {
+              query = query.eq("razorpay_order_id", rzpOrderId);
+            } else if (orderReceipt) {
+              query = query.eq("order_number", orderReceipt);
+            }
+            const { data: sbOrder } = await query.maybeSingle();
+            if (sbOrder) {
+              order = sbOrder;
+              foundInSupabase = true;
+            }
+          } catch {}
 
-          if (orderErr || !order) {
+          if (!order) {
+            try {
+              const { queryOne, query: myQuery } = await import("@/integrations/mysql/client.server");
+              const myOrder = rzpOrderId
+                ? await queryOne<any>(
+                    "SELECT * FROM `orders` WHERE `payment_gateway_order_id` = ? OR `order_number` = ? LIMIT 1",
+                    [rzpOrderId, orderReceipt || ""]
+                  )
+                : await queryOne<any>("SELECT * FROM `orders` WHERE `order_number` = ? LIMIT 1", [orderReceipt]);
+              if (myOrder) {
+                const items = await myQuery<any>("SELECT * FROM `order_items` WHERE `order_id` = ?", [myOrder.id]);
+                order = {
+                  ...myOrder,
+                  audit_log: typeof myOrder.audit_log === "string" ? JSON.parse(myOrder.audit_log) : myOrder.audit_log,
+                  order_items: items,
+                };
+              }
+            } catch (myErr: any) {
+              console.warn("[Razorpay Webhook] MySQL lookup notice:", myErr.message);
+            }
+          }
+
+          if (!order) {
             console.warn(`[Razorpay Webhook] Order not found for identifier: ${rzpOrderId || orderReceipt}`);
             return new Response(JSON.stringify({ received: true, note: "Order not found" }), {
               status: 200,
@@ -108,46 +139,81 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
 
             const nextStatus = order.status === "pending" || order.status === "awaiting_payment" ? "confirmed" : order.status;
 
-            // Update order status and gateway payload
-            await supabaseAdmin
-              .from("orders")
-              .update({
-                payment_status: "paid",
-                status: nextStatus,
-                payment_gateway_payload: paymentEntity || orderEntity,
-                audit_log: updatedAudit,
-              })
-              .eq("id", order.id);
+            // Update order status and gateway payload in Supabase (if present)
+            if (foundInSupabase) {
+              try {
+                await supabaseAdmin
+                  .from("orders")
+                  .update({
+                    payment_status: "paid",
+                    status: nextStatus,
+                    razorpay_payment_id: rzpPaymentId || null,
+                    payment_gateway_payload: paymentEntity || orderEntity,
+                    audit_log: updatedAudit,
+                  })
+                  .eq("id", order.id);
+              } catch {}
+            }
 
-            // Deduct stock for items
+            // Always update Hostinger MySQL
+            try {
+              const { execute } = await import("@/integrations/mysql/client.server");
+              await execute(
+                `UPDATE \`orders\`
+                 SET \`payment_status\` = 'paid',
+                     \`status\` = ?,
+                     \`payment_gateway_order_id\` = COALESCE(?, \`payment_gateway_order_id\`),
+                     \`payment_gateway_payment_id\` = ?,
+                     \`payment_gateway_payload\` = ?,
+                     \`audit_log\` = ?
+                 WHERE \`order_number\` = ?`,
+                [
+                  nextStatus,
+                  rzpOrderId || null,
+                  rzpPaymentId || null,
+                  JSON.stringify(paymentEntity || orderEntity || {}),
+                  JSON.stringify(updatedAudit),
+                  order.order_number,
+                ]
+              );
+            } catch (myErr: any) {
+              console.warn("[Razorpay Webhook] MySQL update notice:", myErr.message);
+            }
+
+            // Deduct stock for items (Supabase + MySQL)
             if (Array.isArray(order.order_items)) {
               for (const item of order.order_items) {
                 if (item.product_id) {
-                  try {
-                    const { data: prod } = await supabaseAdmin
-                      .from("products")
-                      .select("stock")
-                      .eq("id", item.product_id)
-                      .single();
-                    if (prod) {
-                      await supabaseAdmin
+                  if (foundInSupabase) {
+                    try {
+                      const { data: prod } = await supabaseAdmin
                         .from("products")
-                        .update({ stock: Math.max(0, (prod.stock ?? 0) - item.quantity) })
-                        .eq("id", item.product_id);
+                        .select("stock")
+                        .eq("id", item.product_id)
+                        .single();
+                      if (prod) {
+                        await supabaseAdmin
+                          .from("products")
+                          .update({ stock: Math.max(0, (prod.stock ?? 0) - item.quantity) })
+                          .eq("id", item.product_id);
+                      }
+                    } catch (stockErr) {
+                      console.error("[Razorpay Webhook] Stock deduction error:", stockErr);
                     }
-                  } catch (stockErr) {
-                    console.error("[Razorpay Webhook] Stock deduction error:", stockErr);
                   }
+                  try {
+                    const { execute } = await import("@/integrations/mysql/client.server");
+                    await execute(
+                      "UPDATE `products` SET `stock` = GREATEST(0, `stock` - ?) WHERE `id` = ?",
+                      [item.quantity, item.product_id]
+                    );
+                  } catch {}
                 }
               }
             }
 
             // Trigger customer and admin notifications
             try {
-              const fullAddress = [order.address_line1, order.address_line2, `${order.city}, ${order.state} ${order.pincode}`]
-                .filter(Boolean)
-                .join(", ");
-
               await dispatchAllOrderNotifications({
                 orderId: order.id,
                 orderNumber: order.order_number,
@@ -155,21 +221,25 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
                 customerName: order.customer_name,
                 customerEmail: order.email,
                 customerPhone: order.phone,
-                shippingAddress: fullAddress,
+                address: `${order.address_line1}${order.address_line2 ? `, ${order.address_line2}` : ""}`,
+                city: order.city,
+                state: order.state,
+                pincode: order.pincode,
                 items: (order.order_items || []).map((it: any) => ({
                   name: it.product_name,
-                  variant: it.variant_label,
-                  quantity: it.quantity,
-                  price: Number(it.unit_price),
-                  subtotal: Number(it.unit_price) * it.quantity,
+                  variantLabel: it.variant_label,
+                  qty: it.quantity,
+                  unitPrice: Number(it.unit_price),
                 })),
                 subtotal: Number(order.subtotal),
                 shipping: Number(order.shipping_amount),
                 discount: Number(order.discount_amount),
                 tax: Number(order.tax_amount || 0),
                 total: Number(order.total),
-                paymentMethod: "online",
+                paymentMethod: "Razorpay (Online Prepaid)",
                 paymentStatus: "paid",
+                orderStatus: nextStatus,
+                notes: order.notes,
               });
             } catch (notifErr) {
               console.error("[Razorpay Webhook] Notification dispatch error:", notifErr);
@@ -194,13 +264,25 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
               },
             ];
 
-            await supabaseAdmin
-              .from("orders")
-              .update({
-                payment_status: "failed",
-                audit_log: updatedAudit,
-              })
-              .eq("id", order.id);
+            if (foundInSupabase) {
+              try {
+                await supabaseAdmin
+                  .from("orders")
+                  .update({
+                    payment_status: "failed",
+                    audit_log: updatedAudit,
+                  })
+                  .eq("id", order.id);
+              } catch {}
+            }
+
+            try {
+              const { execute } = await import("@/integrations/mysql/client.server");
+              await execute(
+                "UPDATE `orders` SET `payment_status` = 'failed', `audit_log` = ? WHERE `order_number` = ?",
+                [JSON.stringify(updatedAudit), order.order_number]
+              );
+            } catch {}
 
             return new Response(JSON.stringify({ received: true, status: "failed" }), {
               status: 200,

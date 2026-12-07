@@ -573,38 +573,56 @@ export const placeOrder = createServerFn({ method: "POST" })
       }
     }
 
-    let razorpay: { orderId: string; keyId: string; amount: number } | null = null;
+    let razorpay: { orderId: string | null; keyId: string; amount: number } | null = null;
     if (data.paymentMethod === "razorpay") {
-      const { createRazorpayOrder } = await import("./razorpay.server");
-      const rp = await createRazorpayOrder({
-        amountInPaise: Math.round(Number(orderRecord.total) * 100),
-        receipt: orderRecord.order_number,
-        notes: { order_number: orderRecord.order_number },
-      });
-      const keyId = rp.keyId;
-
-      try {
-        await supabaseAdmin
-          .from("orders")
-          .update({
-            razorpay_order_id: rp.id,
-            payment_gateway_payload: { razorpay_order_id: rp.id },
-          })
-          .eq("id", orderRecord.id);
-      } catch {}
-
-      // Save Razorpay order ID in Hostinger MySQL
-      try {
-        const { execute } = await import("@/integrations/mysql/client.server");
-        await execute(
-          "UPDATE `orders` SET `payment_gateway_order_id` = ?, `payment_gateway_payload` = ? WHERE `order_number` = ?",
-          [rp.id, JSON.stringify({ razorpay_order_id: rp.id }), orderRecord.order_number]
-        );
-      } catch (myErr: any) {
-        console.warn("[Hostinger MySQL Razorpay Order ID Sync Notice]:", myErr.message);
+      const { createRazorpayOrder, getRazorpayCredentials } = await import("./razorpay.server");
+      const creds = getRazorpayCredentials();
+      if (!creds) {
+        throw new Error("Online payment is not configured yet. Please choose cash on delivery.");
       }
 
-      razorpay = { orderId: rp.id, keyId, amount: rp.amount };
+      const amountInPaise = Math.round(Number(orderRecord.total) * 100);
+      try {
+        const rp = await createRazorpayOrder({
+          amountInPaise,
+          receipt: orderRecord.order_number,
+          notes: { order_number: orderRecord.order_number },
+        });
+        const keyId = rp.keyId;
+
+        try {
+          await supabaseAdmin
+            .from("orders")
+            .update({
+              razorpay_order_id: rp.id,
+              payment_gateway_payload: { razorpay_order_id: rp.id },
+            })
+            .eq("id", orderRecord.id);
+        } catch {}
+
+        // Save Razorpay order ID in Hostinger MySQL
+        try {
+          const { execute } = await import("@/integrations/mysql/client.server");
+          await execute(
+            "UPDATE `orders` SET `payment_gateway_order_id` = ?, `payment_gateway_payload` = ? WHERE `order_number` = ?",
+            [rp.id, JSON.stringify({ razorpay_order_id: rp.id }), orderRecord.order_number]
+          );
+        } catch (myErr: any) {
+          console.warn("[Hostinger MySQL Razorpay Order ID Sync Notice]:", myErr.message);
+        }
+
+        razorpay = { orderId: rp.id, keyId, amount: rp.amount };
+      } catch (rzpErr: any) {
+        const msg = String(rzpErr?.message || "");
+        // If Razorpay blocks shared-hosting server IP (e.g. 400/403 Access Denied),
+        // fall back to Standard Client Checkout (verified via API or signed Razorpay Webhook).
+        if (msg.includes("Access Denied") || msg.includes("403") || msg.includes("timed out")) {
+          console.warn("[Razorpay] Server order init blocked; falling back to Standard Checkout:", msg);
+          razorpay = { orderId: null, keyId: creds.keyId, amount: amountInPaise };
+        } else {
+          throw rzpErr;
+        }
+      }
     }
 
     return {
@@ -629,13 +647,32 @@ export const confirmPayment = createServerFn({ method: "POST" })
     const keySecret = (process.env["RAZORPAY_KEY_SECRET"] || "").replace(/[\s\u200B-\u200D\u2028\u2029\uFEFF]/g, "").trim();
     if (!keySecret) throw new Error("Online payment is not configured.");
 
-    const { createHmac } = await import("crypto");
-    const expected = createHmac("sha256", keySecret)
-      .update(`${data.razorpay_order_id}|${data.razorpay_payment_id}`)
-      .digest("hex");
+    if (!data.razorpay_payment_id || !/^pay_[A-Za-z0-9]+$/.test(data.razorpay_payment_id)) {
+      throw new Error("Invalid Razorpay payment reference.");
+    }
 
-    if (expected !== data.razorpay_signature) {
-      throw new Error("Payment verification failed. Invalid gateway signature.");
+    let isServerVerified = false;
+    let verificationMethod = "pending_webhook";
+
+    if (data.razorpay_order_id && data.razorpay_signature) {
+      const { createHmac } = await import("crypto");
+      const expected = createHmac("sha256", keySecret)
+        .update(`${data.razorpay_order_id}|${data.razorpay_payment_id}`)
+        .digest("hex");
+
+      if (expected !== data.razorpay_signature) {
+        throw new Error("Payment verification failed. Invalid gateway signature.");
+      }
+      isServerVerified = true;
+      verificationMethod = "hmac_signature";
+    } else {
+      // Standard Checkout fallback (no server-created order_id): try server API verification first
+      const { fetchRazorpayPayment } = await import("./razorpay.server");
+      const payment = await fetchRazorpayPayment(data.razorpay_payment_id);
+      if (payment && (payment.status === "captured" || payment.status === "authorized")) {
+        isServerVerified = true;
+        verificationMethod = "razorpay_api";
+      }
     }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
@@ -659,8 +696,8 @@ export const confirmPayment = createServerFn({ method: "POST" })
       try {
         const { queryOne, query: myQuery } = await import("@/integrations/mysql/client.server");
         const myOrder = await queryOne<any>(
-          "SELECT * FROM `orders` WHERE `order_number` = ? OR `payment_gateway_order_id` = ? LIMIT 1",
-          [data.orderNumber, data.razorpay_order_id]
+          "SELECT * FROM `orders` WHERE `order_number` = ? OR (`payment_gateway_order_id` IS NOT NULL AND `payment_gateway_order_id` = ?) LIMIT 1",
+          [data.orderNumber, data.razorpay_order_id || ""]
         );
         if (myOrder) {
           const items = await myQuery<any>("SELECT * FROM `order_items` WHERE `order_id` = ?", [myOrder.id]);
@@ -679,26 +716,30 @@ export const confirmPayment = createServerFn({ method: "POST" })
 
     // If already marked paid, return safely without duplicate stock deduction or notifications
     if (order.payment_status === "paid") {
-      return { ok: true, alreadyPaid: true };
+      return { ok: true, alreadyPaid: true, verified: true };
     }
 
     const nowIso = new Date().toISOString();
+    const nextPaymentStatus = isServerVerified ? "paid" : "verification_pending";
+    const nextOrderStatus = isServerVerified ? "confirmed" : "pending";
     const existingAudit = Array.isArray(order.audit_log) ? order.audit_log : [];
     const updatedAudit = [
       ...existingAudit,
       {
-        action: "payment_verified",
+        action: isServerVerified ? "payment_verified" : "payment_submitted_awaiting_webhook",
         timestamp: nowIso,
-        status: "confirmed",
-        payment_status: "paid",
+        status: nextOrderStatus,
+        payment_status: nextPaymentStatus,
         gateway: "razorpay",
+        verification_method: verificationMethod,
         razorpay_payment_id: data.razorpay_payment_id,
       },
     ];
     const gatewayPayload = {
-      razorpay_order_id: data.razorpay_order_id,
+      razorpay_order_id: data.razorpay_order_id || null,
       razorpay_payment_id: data.razorpay_payment_id,
-      verified_at: nowIso,
+      verification_method: verificationMethod,
+      recorded_at: nowIso,
     };
 
     if (foundInSupabase) {
@@ -706,8 +747,8 @@ export const confirmPayment = createServerFn({ method: "POST" })
         await supabaseAdmin
           .from("orders")
           .update({
-            payment_status: "paid",
-            status: "confirmed",
+            payment_status: nextPaymentStatus,
+            status: nextOrderStatus,
             razorpay_payment_id: data.razorpay_payment_id,
             audit_log: updatedAudit,
             payment_gateway_payload: gatewayPayload,
@@ -721,15 +762,17 @@ export const confirmPayment = createServerFn({ method: "POST" })
       const { execute } = await import("@/integrations/mysql/client.server");
       await execute(
         `UPDATE \`orders\`
-         SET \`payment_status\` = 'paid',
-             \`status\` = 'confirmed',
-             \`payment_gateway_order_id\` = ?,
+         SET \`payment_status\` = ?,
+             \`status\` = ?,
+             \`payment_gateway_order_id\` = COALESCE(NULLIF(?, ''), \`payment_gateway_order_id\`),
              \`payment_gateway_payment_id\` = ?,
              \`payment_gateway_payload\` = ?,
              \`audit_log\` = ?
          WHERE \`order_number\` = ?`,
         [
-          data.razorpay_order_id,
+          nextPaymentStatus,
+          nextOrderStatus,
+          data.razorpay_order_id || "",
           data.razorpay_payment_id,
           JSON.stringify(gatewayPayload),
           JSON.stringify(updatedAudit),
@@ -738,9 +781,14 @@ export const confirmPayment = createServerFn({ method: "POST" })
       );
     } catch (myErr: any) {
       if (!foundInSupabase) {
-        throw new Error("Could not update paid order in Hostinger MySQL: " + myErr.message);
+        throw new Error("Could not update order payment in Hostinger MySQL: " + myErr.message);
       }
       console.warn("[Hostinger MySQL confirmPayment Update Notice]:", myErr.message);
+    }
+
+    if (!isServerVerified) {
+      // Do NOT deduct stock or send Paid invoice until signed Razorpay webhook verifies payment
+      return { ok: true, verified: false, awaitingWebhook: true };
     }
 
     // Deduct stock for items (Supabase + Hostinger MySQL)

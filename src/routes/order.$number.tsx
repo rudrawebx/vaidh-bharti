@@ -114,10 +114,20 @@ function OrderConfirmed() {
               ) : null}
               <div
                 className={`rounded-sm px-4 py-2 text-xs font-semibold uppercase tracking-wider ${
-                  isPaid ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
+                  isPaid
+                    ? "bg-emerald-100 text-emerald-800"
+                    : order?.payment_status === "verification_pending"
+                      ? "bg-blue-100 text-blue-800"
+                      : "bg-amber-100 text-amber-800"
                 }`}
               >
-                {isPaid ? "Paid Online" : "Cash on Delivery"}
+                {isPaid
+                  ? "Paid Online"
+                  : order?.payment_status === "verification_pending"
+                    ? "Payment Verifying"
+                    : isCOD
+                      ? "Cash on Delivery"
+                      : "Payment Pending"}
               </div>
             </div>
 

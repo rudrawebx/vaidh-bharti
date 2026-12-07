@@ -155,15 +155,25 @@ function Checkout() {
       if (result.razorpay) {
         const ok = await loadRazorpay();
         if (!ok) throw new Error("Could not load the payment window. Please try again.");
-        const rp = new window.Razorpay!({
+        const rzpOptions: Record<string, unknown> = {
           key: result.razorpay.keyId,
           amount: result.razorpay.amount,
           currency: "INR",
           name: "Vaidh Bharti",
           description: `Order ${result.orderNumber}`,
-          order_id: result.razorpay.orderId,
+          notes: {
+            order_number: result.orderNumber,
+            customer_name: form.name,
+            customer_phone: form.phone,
+          },
           prefill: { name: form.name, email: form.email, contact: form.phone },
           theme: { color: "#2f4438" },
+          modal: {
+            ondismiss: () => {
+              setPlacing(false);
+              toast.info("Payment window closed. You can retry payment or choose Cash on Delivery.");
+            },
+          },
           handler: async (res: Record<string, string>) => {
             try {
               await confirmPayment({
@@ -180,7 +190,11 @@ function Checkout() {
               toast.error("Payment could not be verified. Please contact us with your order number.");
             }
           },
-        });
+        };
+        if (result.razorpay.orderId) {
+          rzpOptions["order_id"] = result.razorpay.orderId;
+        }
+        const rp = new window.Razorpay!(rzpOptions);
         rp.open();
         setPlacing(false);
         return;

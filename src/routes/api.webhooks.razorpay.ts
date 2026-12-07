@@ -60,7 +60,7 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
           console.log(`[Razorpay Webhook] Received event: ${event} for order: ${rzpOrderId || orderReceipt}`);
 
           // Find corresponding order in Supabase or Hostinger MySQL
-          if (!rzpOrderId && !orderReceipt) {
+          if (!rzpOrderId && !orderReceipt && !rzpPaymentId) {
             return new Response(JSON.stringify({ received: true, ignored: "Missing order identifier" }), {
               status: 200,
               headers: { "Content-Type": "application/json" },
@@ -75,6 +75,8 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
               query = query.eq("razorpay_order_id", rzpOrderId);
             } else if (orderReceipt) {
               query = query.eq("order_number", orderReceipt);
+            } else if (rzpPaymentId) {
+              query = query.eq("razorpay_payment_id", rzpPaymentId);
             }
             const { data: sbOrder } = await query.maybeSingle();
             if (sbOrder) {
@@ -86,12 +88,21 @@ export const Route = createFileRoute("/api/webhooks/razorpay")({
           if (!order) {
             try {
               const { queryOne, query: myQuery } = await import("@/integrations/mysql/client.server");
-              const myOrder = rzpOrderId
-                ? await queryOne<any>(
-                    "SELECT * FROM `orders` WHERE `payment_gateway_order_id` = ? OR `order_number` = ? LIMIT 1",
-                    [rzpOrderId, orderReceipt || ""]
-                  )
-                : await queryOne<any>("SELECT * FROM `orders` WHERE `order_number` = ? LIMIT 1", [orderReceipt]);
+              const myOrder = await queryOne<any>(
+                `SELECT * FROM \`orders\`
+                 WHERE (? <> '' AND \`payment_gateway_order_id\` = ?)
+                    OR (? <> '' AND \`order_number\` = ?)
+                    OR (? <> '' AND \`payment_gateway_payment_id\` = ?)
+                 LIMIT 1`,
+                [
+                  rzpOrderId || "",
+                  rzpOrderId || "",
+                  orderReceipt || "",
+                  orderReceipt || "",
+                  rzpPaymentId || "",
+                  rzpPaymentId || "",
+                ]
+              );
               if (myOrder) {
                 const items = await myQuery<any>("SELECT * FROM `order_items` WHERE `order_id` = ?", [myOrder.id]);
                 order = {

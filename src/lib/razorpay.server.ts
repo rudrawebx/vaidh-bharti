@@ -88,3 +88,50 @@ export async function createRazorpayOrder(params: {
   const rp = JSON.parse(result.body) as { id: string; amount: number };
   return { id: rp.id, amount: rp.amount, keyId: creds.keyId };
 }
+
+export async function fetchRazorpayPayment(
+  paymentId: string
+): Promise<{ id: string; status: string; amount: number; order_id?: string | null } | null> {
+  const creds = getRazorpayCredentials();
+  if (!creds) return null;
+
+  const authHeader = `Basic ${Buffer.from(`${creds.keyId}:${creds.keySecret}`, "utf8").toString("base64")}`;
+
+  try {
+    const result = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      const req = https.request(
+        {
+          hostname: "api.razorpay.com",
+          port: 443,
+          path: `/v1/payments/${encodeURIComponent(paymentId)}`,
+          method: "GET",
+          family: 4,
+          timeout: 12000,
+          headers: {
+            Authorization: authHeader,
+            Accept: "application/json",
+            "User-Agent": "Razorpay-Node/2.9.6",
+          },
+        },
+        (res) => {
+          let data = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => {
+            data += chunk;
+          });
+          res.on("end", () => resolve({ statusCode: res.statusCode ?? 0, body: data }));
+        }
+      );
+      req.on("timeout", () => req.destroy(new Error("Razorpay payment fetch timed out")));
+      req.on("error", reject);
+      req.end();
+    });
+
+    if (result.statusCode >= 200 && result.statusCode < 300) {
+      return JSON.parse(result.body) as { id: string; status: string; amount: number; order_id?: string | null };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

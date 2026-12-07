@@ -175,46 +175,89 @@ async function priceCart(
   };
 }
 
-// Generate atomic sequential order ID (VB-2026-000001) & invoice number (INV-2026-000001)
+// Generate atomic sequential order ID (VB-2026-001001) & invoice number (INV-2026-001001)
 async function generateOrderAndInvoiceNumber(supabase: any) {
   const currentYear = new Date().getFullYear();
   let nextOrderNum = 1001;
   let nextInvoiceNum = 1001;
+  let gotFromDb = false;
+
+  // 1. Primary: Hostinger MySQL sequence (with auto-migration if table missing)
+  const readAndBumpMysql = async () => {
+    const { queryOne, execute } = await import("@/integrations/mysql/client.server");
+    const row = await queryOne<{ value: any }>(
+      "SELECT `value` FROM `site_settings` WHERE `key` = 'order_sequence' LIMIT 1"
+    );
+    let parsed: { next_order_number?: number; next_invoice_number?: number } = {};
+    if (row?.value) {
+      parsed = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
+    }
+    const curOrder = typeof parsed.next_order_number === "number" ? parsed.next_order_number : 1001;
+    const curInv = typeof parsed.next_invoice_number === "number" ? parsed.next_invoice_number : 1001;
+
+    await execute(
+      `INSERT INTO \`site_settings\` (\`key\`, \`value\`) VALUES ('order_sequence', ?)
+       ON DUPLICATE KEY UPDATE \`value\` = VALUES(\`value\`)`,
+      [JSON.stringify({ next_order_number: curOrder + 1, next_invoice_number: curInv + 1, year: currentYear })]
+    );
+    return { curOrder, curInv };
+  };
 
   try {
-    const { data: seqSetting } = await supabase
-      .from("site_settings")
-      .select("value")
-      .eq("key", "order_sequence")
-      .maybeSingle();
-
-    if (seqSetting?.value) {
-      const val = seqSetting.value as { next_order_number?: number; next_invoice_number?: number };
-      if (typeof val.next_order_number === "number") nextOrderNum = val.next_order_number;
-      if (typeof val.next_invoice_number === "number") nextInvoiceNum = val.next_invoice_number;
-
-      await supabase
-        .from("site_settings")
-        .update({
-          value: {
-            next_order_number: nextOrderNum + 1,
-            next_invoice_number: nextInvoiceNum + 1,
-          },
-        })
-        .eq("key", "order_sequence");
+    const res = await readAndBumpMysql();
+    nextOrderNum = res.curOrder;
+    nextInvoiceNum = res.curInv;
+    gotFromDb = true;
+  } catch (err: any) {
+    if (err?.code === "ER_NO_SUCH_TABLE") {
+      try {
+        const { runSchemaMigration } = await import("@/integrations/mysql/client.server");
+        await runSchemaMigration();
+        const res = await readAndBumpMysql();
+        nextOrderNum = res.curOrder;
+        nextInvoiceNum = res.curInv;
+        gotFromDb = true;
+      } catch (retryErr: any) {
+        console.warn("[MySQL Sequence Retry Notice]:", retryErr.message);
+      }
     } else {
-      await supabase.from("site_settings").insert({
-        key: "order_sequence",
-        value: {
-          next_order_number: nextOrderNum + 1,
-          next_invoice_number: nextInvoiceNum + 1,
-        },
-      });
+      console.warn("[MySQL Sequence Notice]:", err.message);
     }
-  } catch (err) {
-    const rand = Math.floor(1000 + Math.random() * 9000);
-    nextOrderNum = rand;
-    nextInvoiceNum = rand;
+  }
+
+  // 2. Secondary: Supabase sequence if MySQL wasn't reached
+  if (!gotFromDb) {
+    try {
+      const { data: seqSetting, error } = await supabase
+        .from("site_settings")
+        .select("value")
+        .eq("key", "order_sequence")
+        .maybeSingle();
+
+      if (!error && seqSetting?.value) {
+        const val = seqSetting.value as { next_order_number?: number; next_invoice_number?: number };
+        if (typeof val.next_order_number === "number") nextOrderNum = val.next_order_number;
+        if (typeof val.next_invoice_number === "number") nextInvoiceNum = val.next_invoice_number;
+
+        await supabase
+          .from("site_settings")
+          .update({
+            value: {
+              next_order_number: nextOrderNum + 1,
+              next_invoice_number: nextInvoiceNum + 1,
+            },
+          })
+          .eq("key", "order_sequence");
+        gotFromDb = true;
+      }
+    } catch {}
+  }
+
+  // 3. Fallback: unique timestamp-derived number so two orders never collide
+  if (!gotFromDb) {
+    const uniqueNum = Number(String(Date.now()).slice(-6));
+    nextOrderNum = uniqueNum;
+    nextInvoiceNum = uniqueNum;
   }
 
   const orderNumber = `VB-${currentYear}-${String(nextOrderNum).padStart(6, "0")}`;

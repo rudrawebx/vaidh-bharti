@@ -136,9 +136,9 @@ function OrderConfirmed() {
 
               <a
                 href={`https://wa.me/${site.phone.replace("+", "")}?text=${encodeURIComponent(
-                  `Namaste Vaidh Bharti, I have placed Order ${number} on your website${
-                    order ? ` for ${inr(Number(order.total))}` : ""
-                  }. Please confirm dispatch.`,
+                  order
+                    ? `Namaste Vaidh Bharti, I have placed Order ${number} (${inr(Number(order.total))}, ${order.payment_method?.toUpperCase()}).\nName: ${order.customer_name}\nPhone: ${order.phone}\nItems: ${(order.order_items || []).map((it: any) => `${it.product_name} x${it.quantity}`).join(", ")}\nAddress: ${order.address_line1}, ${order.city}, ${order.state} - ${order.pincode}.\nPlease confirm dispatch.`
+                    : `Namaste Vaidh Bharti, I have placed Order ${number} on your website. Please confirm dispatch.`,
                 )}`}
                 target="_blank"
                 rel="noopener noreferrer"

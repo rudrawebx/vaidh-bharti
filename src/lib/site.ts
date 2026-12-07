@@ -190,7 +190,7 @@ export const productCategories = ["All", "Oils", "Powders", "Shilajit", "Capsule
 export const products: Product[] = [
   {
     slug: "pit-shanti-powder",
-    name: "Pit Shanti Powder",
+    name: "Pit Shant Powder",
     category: "Powders",
     price: 959,
     short: "Soothes severe hyperacidity, acid reflux, peptic ulcers & internal Pitta burning.",

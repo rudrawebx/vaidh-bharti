@@ -5,7 +5,7 @@ import type { ProductDTO } from "@/lib/catalog.functions";
  * traditional area of use, never a medical claim or a promise of cure.
  */
 export const healthGroups = [
-  { slug: "digestive", label: "Digestive Wellness", words: ["digest", "stomach", "pachan", "acidity", "liver", "appetite", "constipat", "gut", "pit shanti", "panch liv", "panch fresh", "uder", "arsho", "pile", "fissure", "fistula", "bowel", "pitt tea"] },
+  { slug: "digestive", label: "Digestive Wellness", words: ["digest", "stomach", "pachan", "acidity", "liver", "appetite", "constipat", "gut", "pit shant", "pit shanti", "panch liv", "panch fresh", "uder", "arsho", "pile", "fissure", "fistula", "bowel", "pitt tea"] },
   { slug: "joint", label: "Joint & Muscle Wellness", words: ["joint", "muscle", "knee", "back", "pain", "arthr", "sandhi", "body ache", "panch vat", "vat"] },
   { slug: "hair", label: "Hair & Scalp Care", words: ["hair", "scalp", "dandruff", "kesh", "onion"] },
   { slug: "skin", label: "Skin Care", words: ["skin", "face", "glow", "twak", "complexion", "acne", "saffron"] },

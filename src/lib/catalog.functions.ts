@@ -843,7 +843,7 @@ export const listCatalog = createServerFn({ method: "GET" }).handler(async () =>
 });
 
 export const getProductBySlug = createServerFn({ method: "GET" })
-  .inputValidator((data: { slug: string }) => data)
+  .validator((data: { slug: string }) => data)
   .handler(async ({ data }) => {
     const slugAliases: Record<string, string> = {
       "pit-shanti-powder-2": "pit-shanti-powder",

@@ -298,7 +298,7 @@ async function deductStockForOrder(supabase: any, lines: PricedCart["lines"]) {
 
 // 1. Quote Cart
 export const quoteCart = createServerFn({ method: "POST" })
-  .inputValidator(
+  .validator(
     (data: {
       items: { slug: string; variantLabel?: string | null | undefined; qty: number }[];
       couponCode?: string | null | undefined;
@@ -400,7 +400,7 @@ async function syncOrderToHostingerMysql(orderRecord: any, lines: any[]) {
 
 // 2. Place Order (COD or Razorpay)
 export const placeOrder = createServerFn({ method: "POST" })
-  .inputValidator((data: unknown) => orderSchema.parse(data))
+  .validator((data: unknown) => orderSchema.parse(data))
   .handler(async ({ data }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
@@ -618,7 +618,7 @@ export const placeOrder = createServerFn({ method: "POST" })
 
 // 3. Confirm Payment (Client Return with HMAC SHA-256 verification)
 export const confirmPayment = createServerFn({ method: "POST" })
-  .inputValidator(
+  .validator(
     (data: {
       orderNumber: string;
       razorpay_order_id: string;
@@ -736,7 +736,7 @@ export const getPaymentConfig = createServerFn({ method: "GET" }).handler(async 
 
 // 5. Customer Order Lookup (for Order Details & Tracking)
 export const lookupOrder = createServerFn({ method: "POST" })
-  .inputValidator((data: { orderNumber: string; phone?: string | null }) => data)
+  .validator((data: { orderNumber: string; phone?: string | null }) => data)
   .handler(async ({ data }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const cleanNum = data.orderNumber.trim().toUpperCase();
@@ -779,7 +779,7 @@ export const lookupOrder = createServerFn({ method: "POST" })
 
 // 6. Admin: Update Order Status & Shipping
 export const updateAdminOrderStatus = createServerFn({ method: "POST" })
-  .inputValidator(
+  .validator(
     (data: {
       orderId: string;
       status?: string;
@@ -925,7 +925,7 @@ export const updateAdminOrderStatus = createServerFn({ method: "POST" })
 
 // 7. Admin: Resend Order Notification (Email or WhatsApp)
 export const resendOrderNotification = createServerFn({ method: "POST" })
-  .inputValidator(
+  .validator(
     (data: { orderId: string; channel: "customer_email" | "admin_email" | "whatsapp" }) => data,
   )
   .handler(async ({ data }) => {
@@ -991,7 +991,7 @@ export const resendOrderNotification = createServerFn({ method: "POST" })
 
 // 8. Admin: Get Full Order Details & Audit Logs
 export const getAdminOrderDetails = createServerFn({ method: "POST" })
-  .inputValidator((data: { orderId: string }) => data)
+  .validator((data: { orderId: string }) => data)
   .handler(async ({ data }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 

@@ -16,7 +16,7 @@ export const enquirySchema = z.object({
 export type EnquiryInput = z.infer<typeof enquirySchema>;
 
 export const submitEnquiry = createServerFn({ method: "POST" })
-  .inputValidator((data: EnquiryInput) => enquirySchema.parse(data))
+  .validator((data: EnquiryInput) => enquirySchema.parse(data))
   .handler(async ({ data }) => {
     // 1. Save to Supabase if configured
     try {

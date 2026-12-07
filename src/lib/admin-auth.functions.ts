@@ -43,7 +43,7 @@ export function verifySessionToken(token: string): { valid: boolean; email?: str
 
 // 1. Admin Login Server Function
 export const loginAdminCredentials = createServerFn({ method: "POST" })
-  .inputValidator((data: { email: string; password: string }) => data)
+  .validator((data: { email: string; password: string }) => data)
   .handler(async ({ data }) => {
     const cleanEmail = (data.email || "").trim().toLowerCase();
     const password = (data.password || "").trim();
@@ -107,7 +107,7 @@ export const loginAdminCredentials = createServerFn({ method: "POST" })
 
 // 2. Admin Session Verification Server Function
 export const verifyAdminSession = createServerFn({ method: "POST" })
-  .inputValidator((data: { token: string }) => data)
+  .validator((data: { token: string }) => data)
   .handler(async ({ data }) => {
     if (!data.token) return { valid: false };
     return verifySessionToken(data.token);
@@ -115,7 +115,7 @@ export const verifyAdminSession = createServerFn({ method: "POST" })
 
 // 3. Admin Change Password Server Function
 export const changeAdminPassword = createServerFn({ method: "POST" })
-  .inputValidator(
+  .validator(
     (data: { token: string; currentPassword: string; newPassword: string }) => data,
   )
   .handler(async ({ data }) => {

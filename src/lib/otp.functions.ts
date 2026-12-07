@@ -21,7 +21,7 @@ export const getOtpConfig = createServerFn({ method: "GET" }).handler(async () =
 }));
 
 export const sendOtp = createServerFn({ method: "POST" })
-  .inputValidator((data: unknown) => z.object({ phone: phoneSchema }).parse(data))
+  .validator((data: unknown) => z.object({ phone: phoneSchema }).parse(data))
   .handler(async ({ data }) => {
     const authKey = process.env["MSG91_AUTH_KEY"];
     const templateId = process.env["MSG91_TEMPLATE_ID"];
@@ -86,7 +86,7 @@ export const sendOtp = createServerFn({ method: "POST" })
   });
 
 export const verifyOtp = createServerFn({ method: "POST" })
-  .inputValidator((data: unknown) =>
+  .validator((data: unknown) =>
     z.object({ phone: phoneSchema, code: z.string().trim().regex(/^\d{4,8}$/, "Enter the code") }).parse(data),
   )
   .handler(async ({ data }) => {

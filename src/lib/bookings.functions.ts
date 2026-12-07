@@ -54,7 +54,7 @@ export const getConsultationFee = createServerFn({ method: "GET" }).handler(asyn
 });
 
 export const getAvailability = createServerFn({ method: "GET" })
-  .inputValidator((data: { date: string }) => data)
+  .validator((data: { date: string }) => data)
   .handler(async ({ data }) => {
     let settings = {
       start_time: "10:00",
@@ -123,7 +123,7 @@ export const getAvailability = createServerFn({ method: "GET" })
   });
 
 export const createBooking = createServerFn({ method: "POST" })
-  .inputValidator((data: unknown) => bookingSchema.parse(data))
+  .validator((data: unknown) => bookingSchema.parse(data))
   .handler(async ({ data }) => {
     let amount = 354;
     try {
@@ -266,7 +266,7 @@ Booked at: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} I
   });
 
 export const confirmBookingPayment = createServerFn({ method: "POST" })
-  .inputValidator(
+  .validator(
     (data: { reference: string; razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string }) =>
       data,
   )
@@ -289,7 +289,7 @@ export const confirmBookingPayment = createServerFn({ method: "POST" })
   });
 
 export const cancelUnpaidBooking = createServerFn({ method: "POST" })
-  .inputValidator((data: { reference: string }) => data)
+  .validator((data: { reference: string }) => data)
   .handler(async ({ data }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     await supabaseAdmin.from("bookings").delete().eq("reference", data.reference).eq("payment_status", "pending");
